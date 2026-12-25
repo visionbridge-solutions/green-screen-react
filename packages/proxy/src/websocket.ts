@@ -18,6 +18,9 @@ interface WsClient {
   ws: WebSocket;
   sessionId: string | null;
   controller: SessionController | null;
+  /** The auth scope this socket was opened under (null = unscoped: the base
+   *  token, or auth disabled). Every later attach is judged against it. */
+  scope: string | null;
 }
 
 const clients: Set<WsClient> = new Set();
@@ -39,6 +42,51 @@ const orphanedControllers: Map<string, SessionController> = new Map();
  *  while the 30-min idle timer still releases genuinely-abandoned sessions. */
 const orphanReapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
 const ORPHAN_TTL_MS = 90_000;
+/** The scope each WS-created session's controller was opened under. A session
+ *  made by a `connect` message lives only in its controller (never in the
+ *  session store), so its scope is remembered beside the controller itself. */
+const controllerScope: WeakMap<SessionController, string | null> = new WeakMap();
+
+/** The controller of a WS-created session: orphaned, or held by a live client. */
+function controllerOf(sessionId: string): SessionController | undefined {
+  const orphan = orphanedControllers.get(sessionId);
+  if (orphan) return orphan;
+  for (const c of sessionClients.get(sessionId) ?? []) {
+    if (c.controller && !c.controller.adopted) return c.controller;
+  }
+  return undefined;
+}
+
+/** The scope a session was opened under — a stored session's own, a WS-created
+ *  one's creator's. `undefined` = there is no such session. */
+function scopeOfSession(sessionId: string): string | null | undefined {
+  const stored = getSession(sessionId);
+  if (stored) return stored.scope ?? null;
+  const ctrl = controllerOf(sessionId);
+  return ctrl ? controllerScope.get(ctrl) ?? null : undefined;
+}
+
+/** Whether `client` may watch or drive `sessionId`. An unscoped client reaches
+ *  everything; a scoped one only a session of its own scope. A session that
+ *  does not exist is nobody's — the caller answers it as "not found", and a
+ *  foreign session is answered the same way, so a scoped client cannot learn
+ *  that an id exists. */
+function mayAttach(client: WsClient, sessionId: string): boolean {
+  if (client.scope === null) return true;
+  const scope = scopeOfSession(sessionId);
+  return scope === undefined || scope === client.scope;
+}
+
+/** A client that named no session follows the DEFAULT one — the store's only
+ *  session, the single-terminal setup a bare `/ws` was made for — and only
+ *  where its scope reaches it. It never follows "whatever is on the wire":
+ *  with more than one session there is no default, and it hears nothing until
+ *  it attaches to one. */
+function followsByDefault(client: WsClient, sessionId: string): boolean {
+  const only = getDefaultSession();
+  if (!only || only.id !== sessionId) return false;
+  return client.scope === null || only.scope === client.scope;
+}
 
 function scheduleOrphanReap(sessionId: string): void {
   const prev = orphanReapTimers.get(sessionId);
@@ -211,15 +259,11 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
     // under its own scope. Refuse (and never index/drive) a foreign session —
     // this closes the WS-side of cross-tenant observe/drive. An unscoped client
     // (base token / auth disabled) is unrestricted, as before.
-    if (sessionId && scope !== null) {
-      const target = getSession(sessionId);
-      if (target && target.scope !== scope) {
-        ws.close(1008, 'forbidden');
-        return;
-      }
+    const client: WsClient = { ws, sessionId, controller: null, scope };
+    if (sessionId && !mayAttach(client, sessionId)) {
+      ws.close(1008, 'forbidden');
+      return;
     }
-
-    const client: WsClient = { ws, sessionId, controller: null };
     clients.add(client);
     indexClient(client);
 
@@ -301,6 +345,7 @@ async function handleWsCommand(ws: WebSocket, client: WsClient, msg: any): Promi
         }
       });
       client.controller = controller;
+      controllerScope.set(controller, client.scope);
 
       // Generate a session ID and track it
       const sessionId = crypto.randomUUID();
@@ -367,6 +412,14 @@ async function handleWsCommand(ws: WebSocket, client: WsClient, msg: any): Promi
       // Reattach is local-proxy-specific (session persistence across page reloads).
       // Find the existing controller by scanning all clients with this session ID.
       let existingController: SessionController | null = null;
+      // A scoped client reattaches only to a session of its own scope. This
+      // message was the one attach with no such check: any authenticated
+      // client naming a session id was bound to it, screen and keyboard. A
+      // foreign session is answered exactly as one that does not exist.
+      if (sessionId && !mayAttach(client, sessionId)) {
+        wsSend(ws, { type: 'error', message: SESSION_NOT_FOUND });
+        break;
+      }
       if (sessionId) {
         // Check orphaned controllers first (from page reloads)
         const orphan = orphanedControllers.get(sessionId);
@@ -445,7 +498,7 @@ async function handleWsCommand(ws: WebSocket, client: WsClient, msg: any): Promi
           wsSend(ws, { type: 'connected', sessionId: session.id });
           sessionLifecycle.emit('session.resumed', session.id);
         } else {
-          wsSend(ws, { type: 'error', message: 'Session not found or disconnected' });
+          wsSend(ws, { type: 'error', message: SESSION_NOT_FOUND });
         }
       }
       break;
@@ -525,12 +578,25 @@ async function handleWsCommand(ws: WebSocket, client: WsClient, msg: any): Promi
   }
 }
 
+/** What a reattach to no session answers — and to a session outside the
+ *  client's scope, word for word. */
+const SESSION_NOT_FOUND = 'Session not found or disconnected';
+
 function wsSend(ws: WebSocket, data: object): void {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(data));
   }
 }
 
+/**
+ * A session's frame goes to the clients attached to THAT session, and to a
+ * client that named none only while this is the default (the only) session.
+ *
+ * It used to go to every unassigned client as well, whatever the session: a
+ * socket that had not attached yet — or never did — received the screens of
+ * every session on the proxy, each tenant's among them. An integrator that
+ * relayed such a socket to a browser relayed all of it.
+ */
 function broadcastToSession(sessionId: string, message: string, exclude?: WebSocket): void {
   const targets = sessionClients.get(sessionId);
   if (targets) {
@@ -541,9 +607,8 @@ function broadcastToSession(sessionId: string, message: string, exclude?: WebSoc
     }
   }
   for (const client of unassignedClients) {
-    if (client.ws !== exclude && client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(message);
-    }
+    if (client.ws === exclude || client.ws.readyState !== WebSocket.OPEN) continue;
+    if (followsByDefault(client, sessionId)) client.ws.send(message);
   }
 }
 
