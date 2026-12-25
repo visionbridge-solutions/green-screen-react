@@ -624,6 +624,28 @@ export class ScreenBuffer {
   }
 
   /**
+   * Whether what is typed into a field is kept off the glass: a non-display
+   * INPUT field — the one `toScreenData` flags `is_input` + `is_non_display`.
+   * The buffer holds its characters (the host is owed them on the next AID);
+   * nothing that leaves the proxy as a picture of the screen does.
+   */
+  concealsInput(field: FieldDef): boolean {
+    return this.isInputField(field) && this.isNonDisplay(field);
+  }
+
+  /** Buffer offsets of every cell a concealed input field covers. */
+  private concealedCells(): Set<number> {
+    const cells = new Set<number>();
+    const size = this.rows * this.cols;
+    for (const f of this.fields) {
+      if (!this.concealsInput(f)) continue;
+      const start = f.row * this.cols + f.col;
+      for (let i = 0; i < f.length && start + i < size; i++) cells.add(start + i);
+    }
+    return cells;
+  }
+
+  /**
    * Determine which row to use as the operator error/message line.
    * Per lib5250 dbuffer.c:934-944: byte 3 of the SOH header (1-based) if
    * set, otherwise the last row.
@@ -993,7 +1015,10 @@ export class ScreenBuffer {
    *
    * @param modifiedOnly — when true, only fields whose MDT bit is currently
    *   set are returned. When false, every input field (including unmodified)
-   *   is returned. Protected fields are always excluded.
+   *   is returned. Protected fields are always excluded. A non-display input
+   *   field answers blanks: a terminal never shows what was typed there, and
+   *   this read-back is a view of the terminal (`modified` still says a write
+   *   landed).
    */
   readFieldValues(modifiedOnly: boolean = true): import('green-screen-types').FieldValue[] {
     const out: import('green-screen-types').FieldValue[] = [];
@@ -1007,6 +1032,7 @@ export class ScreenBuffer {
         const cc = c % this.cols;
         value += this.getChar(r, cc);
       }
+      if (this.concealsInput(f)) value = ' '.repeat(f.length);
       out.push({
         row: f.row,
         col: f.col,
@@ -1023,6 +1049,11 @@ export class ScreenBuffer {
     // Build content as newline-separated rows, sanitising control characters
     // and replacing 5250 indicator characters that the host sends without
     // an SA charset switch (common on pub400 and other non-GUI hosts).
+    //
+    // A non-display input field (a password) is blank here, as on a real
+    // terminal: every frame is pushed to each client watching the session and
+    // kept by whoever records it, and it used to carry the characters as typed.
+    const concealed = this.concealedCells();
     const lines: string[] = [];
     for (let r = 0; r < this.rows; r++) {
       const start = r * this.cols;
@@ -1031,7 +1062,7 @@ export class ScreenBuffer {
         const ch = this.buffer[start + c];
         const code = ch.charCodeAt(0);
         // Replace control characters (< 0x20) and DEL (0x7F) with space
-        if (code < 0x20 || code === 0x7F || code >= 0x80 && code <= 0x9F) {
+        if (concealed.has(start + c) || code < 0x20 || code === 0x7F || code >= 0x80 && code <= 0x9F) {
           row += ' ';
         } else {
           row += ch;

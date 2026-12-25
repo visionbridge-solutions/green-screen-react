@@ -293,7 +293,15 @@ export class ScreenBuffer3270 {
       .sort((a, b) => a.startAddr - b.startAddr);
   }
 
-  /** MDT read primitive — current text of input fields (see 5250 parity). */
+  /** Whether what is typed into a field is kept off the glass: a hidden
+   *  (non-display) INPUT field. The buffer keeps its characters for the host;
+   *  no picture of the screen that leaves the proxy carries them. */
+  concealsInput(field: FieldDef3270): boolean {
+    return !this.isProtected(field) && this.isHidden(field);
+  }
+
+  /** MDT read primitive — current text of input fields (see 5250 parity). A
+   *  hidden input field answers blanks. */
   readFieldValues(modifiedOnly: boolean = true): FieldValue[] {
     const out: FieldValue[] = [];
     for (const f of this.fields) {
@@ -304,7 +312,7 @@ export class ScreenBuffer3270 {
         row,
         col,
         length: f.length,
-        value: this.getFieldValue(f),
+        value: this.concealsInput(f) ? ' '.repeat(f.length) : this.getFieldValue(f),
         modified: f.modified,
       });
     }
@@ -370,10 +378,17 @@ export class ScreenBuffer3270 {
 
   /** Convert to protocol-agnostic ScreenData for the frontend */
   toScreenData() {
+    // A hidden input field (a password) is blank in the picture, as on a real
+    // terminal — the buffer keeps what was typed, for the host alone.
+    const cells = this.buffer.slice(0, this.size);
+    for (const f of this.fields) {
+      if (!this.concealsInput(f)) continue;
+      for (let i = 0; i < f.length; i++) cells[(f.startAddr + i) % this.size] = ' ';
+    }
     const lines: string[] = [];
     for (let r = 0; r < this.rows; r++) {
       const start = r * this.cols;
-      lines.push(this.buffer.slice(start, start + this.cols).join(''));
+      lines.push(cells.slice(start, start + this.cols).join(''));
     }
     const content = lines.join('\n');
 
