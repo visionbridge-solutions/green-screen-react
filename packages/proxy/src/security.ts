@@ -28,8 +28,9 @@
  * This module is pure config + validators (no Express/ws imports) so it is unit-
  * testable in isolation and safe to import anywhere.
  */
+import { lookup as dnsLookup, type LookupAddress } from 'dns';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { isIP } from 'net';
+import { isIP, type LookupFunction } from 'net';
 
 function envList(name: string): string[] {
   const raw = process.env[name];
@@ -241,3 +242,31 @@ export function assertResolvedAllowed(resolvedIp: string, policy = getEgressPoli
   }
   return { ok: true };
 }
+
+/**
+ * The resolver every host socket is opened with: the system's own lookup, and
+ * then `assertResolvedAllowed` on each address it answered.
+ *
+ * `validateEgressTarget` judges a hostname before anything resolves it, so on
+ * its own it stops a literal private address and nothing else: a NAME that
+ * answers at one passed (and a name can change its answer between the check
+ * and the dial). The socket connects to exactly what this function returns,
+ * so the address that was judged is the address dialled. A no-op unless the
+ * integrator turned `GS_PROXY_BLOCK_PRIVATE` on; an IP literal never comes
+ * here (nothing to resolve) and is judged by `validateEgressTarget`.
+ */
+export const egressLookup: LookupFunction = (hostname, options, callback) => {
+  dnsLookup(hostname, options, (err, address, family) => {
+    if (err) return callback(err, address as string, family);
+    const answers = Array.isArray(address) ? (address as LookupAddress[]).map((a) => a.address) : [address as string];
+    for (const ip of answers) {
+      const check = assertResolvedAllowed(ip);
+      if (!check.ok) {
+        const refused: NodeJS.ErrnoException = new Error(`${hostname}: ${check.reason}`);
+        refused.code = 'EGRESS_BLOCKED';
+        return callback(refused, address as string, family);
+      }
+    }
+    callback(null, address as string, family);
+  });
+};

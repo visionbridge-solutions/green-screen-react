@@ -2,6 +2,7 @@ import * as net from 'net';
 import { EventEmitter } from 'events';
 import { TELNET, TelnetRecordStream } from '../net/telnet.js';
 import { FirstByteWatch, closedBeforeDataError } from '../net/closed-before-data.js';
+import { egressLookup } from '../security.js';
 import { TERMINAL_TYPE, TN3270E } from './constants.js';
 
 export interface TN3270ConnectOptions {
@@ -102,7 +103,7 @@ export class TN3270Connection extends EventEmitter {
 
       this.socket.once('error', onError);
 
-      this.socket.connect(port, host, () => {
+      this.socket.connect({ port, host, lookup: egressLookup }, () => {
         this.connected = true;
         this.lastRecvAtMs = Date.now();
         this.socket!.removeListener('error', onError);

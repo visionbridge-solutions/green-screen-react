@@ -2,6 +2,7 @@ import * as net from 'net';
 import { EventEmitter } from 'events';
 import { TELNET } from '../net/telnet.js';
 import { FirstByteWatch, closedBeforeDataError } from '../net/closed-before-data.js';
+import { egressLookup } from '../security.js';
 import { TERMINAL_TYPE, CTRL } from './constants.js';
 
 export interface ConnectionEvents {
@@ -70,7 +71,7 @@ export class HP6530Connection extends EventEmitter {
 
       this.socket.once('error', onError);
 
-      this.socket.connect(port, host, () => {
+      this.socket.connect({ port, host, lookup: egressLookup }, () => {
         this._connected = true;
         this.socket!.removeListener('error', onError);
 

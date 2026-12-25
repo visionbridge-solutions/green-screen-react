@@ -4,6 +4,7 @@ import { EventEmitter } from 'events';
 import { TELNET, TERMINAL_TYPE as DEFAULT_TERMINAL_TYPE } from './constants.js';
 import { TelnetRecordStream } from '../net/telnet.js';
 import { FirstByteWatch, closedBeforeDataError } from '../net/closed-before-data.js';
+import { egressLookup } from '../security.js';
 
 export interface ConnectionEvents {
   connected: () => void;
@@ -211,6 +212,7 @@ export class TN5250Connection extends EventEmitter {
           {
             host,
             port,
+            lookup: egressLookup,
             rejectUnauthorized: options.tlsVerify !== false,
             ca: options.caCert ? [options.caCert] : undefined,
           },
@@ -218,7 +220,7 @@ export class TN5250Connection extends EventEmitter {
         );
       } else {
         this.socket = new net.Socket();
-        this.socket.connect(port, host, onConnected);
+        this.socket.connect({ port, host, lookup: egressLookup }, onConnected);
       }
 
       this.socket.setTimeout(options?.connectTimeout ?? 30000);

@@ -2,6 +2,7 @@ import * as net from 'net';
 import { EventEmitter } from 'events';
 import { TELNET, DEFAULT_TERMINAL_TYPE, DEFAULT_ROWS, DEFAULT_COLS } from './constants.js';
 import { FirstByteWatch, closedBeforeDataError } from '../net/closed-before-data.js';
+import { egressLookup } from '../security.js';
 
 export interface VTConnectionOptions {
   terminalType?: string;
@@ -87,7 +88,7 @@ export class VTConnection extends EventEmitter {
 
       this.socket.once('error', onError);
 
-      this.socket.connect(port, host, () => {
+      this.socket.connect({ port, host, lookup: egressLookup }, () => {
         this.connected = true;
         this.lastRecvAtMs = Date.now();
         this.socket!.removeListener('error', onError);
